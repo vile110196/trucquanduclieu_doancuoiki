@@ -1,0 +1,10 @@
+.venv/
+.idea/
+.verification/
+__pycache__/
+.ipynb_checkpoints/
+data/
+results/
+figures/
+report/
+*.zip
