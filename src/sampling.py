@@ -3,6 +3,7 @@
 from time import perf_counter
 import tracemalloc
 
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 import numpy as np
 import pandas as pd
@@ -20,6 +21,13 @@ METHODS = {
 SIZES = (500, 1000, 2000, 5000, 10000)
 SEEDS = range(42, 72)
 BENCHMARK_COLUMNS = [LABEL, "flow_duration", PAYLOAD]
+STRATIFIED_METHODS = ("proportional", "minimum")
+BENCHMARK_PLOTS = {
+    "m5_time": (("prepare_ms", "Chuẩn bị (ms)"), ("sample_ms", "Chọn mẫu (ms)")),
+    "m5_memory": (("python_peak_mib", "Đỉnh cấp phát Python (MiB)"),),
+    "m5_render": (("figure_ms", "Dựng hình (ms)"), ("render_ms", "Kết xuất hình (ms)")),
+}
+MEMORY_SCOPE = "Đỉnh tracemalloc từ chuẩn bị phân tầng đến kết xuất Matplotlib, ngoài bước đọc Parquet."
 
 
 def allocate(m, weights, capacity):
@@ -118,9 +126,25 @@ def probability_tables(counts, n):
 
 def drawing(sample):
     figure = Figure(figsize=(6, 4), dpi=100)
+    FigureCanvasAgg(figure)
     axes = figure.subplots()
     axes.scatter(sample.flow_duration, sample[PAYLOAD], s=5, alpha=.3)
     return figure
+
+
+def python_peak_mib(data, labels, method, m, seed):
+    figure = None
+    tracemalloc.start()
+    try:
+        groups = strata(labels) if method in STRATIFIED_METHODS else None
+        indices = sample_indices(method, labels, m, seed, groups)
+        figure = drawing(data.iloc[indices])
+        figure.canvas.draw()
+        return tracemalloc.get_traced_memory()[1] / 1024**2
+    finally:
+        tracemalloc.stop()
+        if figure is not None:
+            figure.clear()
 
 
 def m5():
@@ -135,7 +159,9 @@ def m5():
     write_table(probability, "m5_probability")
     write_table(bounds, "m5_thresholds")
     for method in METHODS:
-        drawing(data.iloc[sample_indices(method, labels, 500, 41)]).clear()
+        figure = drawing(data.iloc[sample_indices(method, labels, min(500, n), 41)])
+        figure.canvas.draw()
+        figure.clear()
     rows = []
     for method in METHODS:
         for m in SIZES:
@@ -145,7 +171,7 @@ def m5():
                 read_ms = (perf_counter() - t0) * 1000
                 labels = data[LABEL].to_numpy()
                 t0 = perf_counter()
-                groups = strata(labels) if method in ("proportional", "minimum") else None
+                groups = strata(labels) if method in STRATIFIED_METHODS else None
                 prepare_ms = (perf_counter() - t0) * 1000
                 t0 = perf_counter()
                 indices = sample_indices(method, labels, m, seed, groups)
@@ -154,16 +180,13 @@ def m5():
                 assert len(indices) == len(np.unique(indices)) == m
                 t0 = perf_counter()
                 figure = drawing(sample)
-                figure_ms = (perf_counter() - t0) * 1000
+                created = perf_counter()
+                figure.canvas.draw()
+                rendered = perf_counter()
+                figure_ms = (created - t0) * 1000
+                render_ms = (rendered - created) * 1000
                 figure.clear()
-                tracemalloc.start()
-                try:
-                    traced_indices = sample_indices(method, labels, m, seed, groups)
-                    traced_figure = drawing(data.iloc[traced_indices])
-                    peak = tracemalloc.get_traced_memory()[1] / 1024**2
-                finally:
-                    tracemalloc.stop()
-                traced_figure.clear()
+                peak = python_peak_mib(data, labels, method, m, seed)
                 observed = sample[LABEL].value_counts().reindex(LABELS, fill_value=0)
                 retained = int(observed.gt(0).sum())
                 rare = observed.loc[list(RARE)].gt(0)
@@ -174,11 +197,11 @@ def m5():
                     "tvd": tvd(baseline, observed / m),
                     "max_delta_pp": (baseline - observed / m).abs().max() * 100,
                     "read_ms": read_ms, "prepare_ms": prepare_ms, "sample_ms": sample_ms,
-                    "figure_ms": figure_ms, "python_peak_mib": peak,
+                    "figure_ms": figure_ms, "render_ms": render_ms, "python_peak_mib": peak,
                 })
     runs = write_table(pd.DataFrame(rows), "m5_runs")
     metrics = ["coverage", "rare_retention", "fin_present", "ssh_present", "tvd", "max_delta_pp"]
-    timings = ["read_ms", "prepare_ms", "sample_ms", "figure_ms", "python_peak_mib"]
+    timings = ["read_ms", "prepare_ms", "sample_ms", "figure_ms", "render_ms", "python_peak_mib"]
     grouped = runs.groupby(["method", "m"])
     summary = grouped[metrics].mean()
     for q, name in ((.25, "q1"), (.5, "median"), (.75, "q3")):

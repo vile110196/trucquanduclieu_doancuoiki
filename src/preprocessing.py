@@ -1,16 +1,22 @@
 """Đọc RT-IoT2022 và xây dựng các tập phân tích D0–D5."""
 
+from collections import Counter
+from csv import reader
+from io import TextIOWrapper
 from pathlib import Path
 from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
 
+from .schema import RAW_COLUMNS
+
 ROOT = Path(__file__).resolve().parents[1]
 RAW = ROOT / "data/raw/rt-iot2022.zip"
 PARQUET = ROOT / "data/processed/flows.parquet"
 RESULTS = ROOT / "results"
 FIGURES = ROOT / "figures"
+FIGURE_PREVIEWS = ROOT / ".verification" / "figure-previews"
 LABEL = "Attack_type"
 PAYLOAD = "flow_pkts_payload.tot"
 NORMAL = ("Thing_Speak", "MQTT_Publish", "Wipro_bulb")
@@ -24,10 +30,11 @@ RARE = ("NMAP_FIN_SCAN", "Metasploit_Brute_Force_SSH")
 CATEGORICAL = ["proto", "service", LABEL]
 IDS = ["source_index", "row_id"]
 PORTS = ["id.orig_p", "id.resp_p"]
-CORR_COLUMNS = [
-    "flow_duration", "fwd_pkts_tot", "bwd_pkts_tot", PAYLOAD,
-    "flow_iat.avg", "flow_pkts_per_sec",
-]
+CORR_NAMES = {
+    "flow_duration": "Thời lượng", "fwd_pkts_tot": "Gói đi", "bwd_pkts_tot": "Gói về",
+    PAYLOAD: "Payload", "flow_iat.avg": "IAT TB", "flow_pkts_per_sec": "Gói/giây",
+}
+CORR_COLUMNS = list(CORR_NAMES)
 KS = (0, 1, 5, 10, 50, 100, 500)
 UCI = "https://archive.ics.uci.edu/dataset/942/rt-iot2022"
 
@@ -42,11 +49,29 @@ def read_table(name):
     return pd.read_csv(RESULTS / f"{name}.csv")
 
 
+def check_columns(header, expected=RAW_COLUMNS):
+    names = [str(name).strip() for name in header]
+    names = ["source_index" if name in ("", "Unnamed: 0") else name for name in names]
+    counts = Counter(names)
+    issues = [
+        *(("missing", name, 0) for name in expected if name not in counts),
+        *(("extra", name, count) for name, count in counts.items() if name not in expected),
+        *(("duplicate", name, count) for name, count in counts.items() if count > 1),
+    ]
+    write_table(pd.DataFrame(issues, columns=["issue", "column", "occurrences"]), "schema_errors")
+    if issues:
+        raise ValueError("Tiêu đề CSV cần rà soát. Xem results/schema_errors.csv.")
+    return names
+
+
 def read_raw():
-    if not RAW.is_file():
-        raise FileNotFoundError("Chưa có data/raw/rt-iot2022.zip. Tải bộ dữ liệu theo hướng dẫn trong README.md.")
-    with ZipFile(RAW) as archive, archive.open("RT_IOT2022") as source:
-        raw = pd.read_csv(source, float_precision="round_trip")
+    with ZipFile(RAW) as archive:
+        with TextIOWrapper(archive.open("RT_IOT2022"), encoding="utf-8-sig", newline="") as source:
+            names = check_columns(next(reader(source), []))
+        with archive.open("RT_IOT2022") as source:
+            raw = pd.read_csv(source, header=0, names=names, encoding="utf-8-sig",
+                              float_precision="round_trip")
+    raw = raw.loc[:, list(RAW_COLUMNS)]
     raw.insert(0, "row_id", np.arange(len(raw)))
     return raw
 
@@ -59,12 +84,9 @@ def feature_columns(frame):
 
 
 def normalize(raw):
-    data = raw.copy()
-    data.columns = data.columns.str.strip()
-    data = data.rename(columns={"Unnamed: 0": "source_index"})
-    expected = set([*IDS, *CATEGORICAL, *PORTS, *CORR_COLUMNS])
-    if not expected.issubset(data.columns) or not data.columns.is_unique or len(data.columns) != 86:
-        raise ValueError("Lược đồ đầu vào thay đổi. Kiểm tra tệp gốc trước khi tiếp tục.")
+    ordered = ("row_id", *RAW_COLUMNS)
+    names = check_columns(raw.columns, ordered)
+    data = raw.set_axis(names, axis="columns").loc[:, list(ordered)].copy()
     errors = []
     for col in data.columns:
         original = data[col]

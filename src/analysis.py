@@ -1,4 +1,4 @@
-"""Phân tích mô tả B1–B3, M1–M4 và đối chứng thống kê."""
+"""Phân tích mô tả B1–B7, M1–M4 và đối chứng thống kê."""
 
 from itertools import combinations
 
@@ -12,6 +12,11 @@ from .preprocessing import (
 )
 
 METRICS = {"flows": "Luồng", "packets": "Gói", "payload": "Payload (byte)"}
+DURATION_SCENARIOS = {
+    "T0": "Giữ mọi thời lượng và tốc độ gốc",
+    "T1": "Thời lượng dương, giữ tốc độ gốc",
+    "T2": "Cùng luồng với T1, tính lại gói/giây bằng số gói chia thời lượng",
+}
 
 
 def tvd(p, q):
@@ -39,8 +44,33 @@ def shares(data):
     return values
 
 
+def duration_by_label(data):
+    groups = data.groupby(LABEL, sort=True).flow_duration
+    summary = groups.quantile([.25, .5, .75]).unstack().rename(columns={.25: "q1", .5: "median", .75: "q3"})
+    return summary.assign(n=groups.size(), unit="giây").reset_index()
+
+
+def service_distribution(data):
+    observed = data.loc[data.service_known, "service"].value_counts().rename_axis("service").reset_index(name="flows")
+    common = observed.sort_values(["flows", "service"], ascending=[False, True]).service.head(6).tolist()
+    service = data.service.where(data.service.isin(common), "Khác").where(data.service_known, "Chưa xác định")
+    counts = pd.crosstab(data[LABEL], service).reindex(columns=[*common, "Chưa xác định", "Khác"], fill_value=0)
+    totals = counts.sum(axis=1)
+    rows = counts.rename_axis(columns="service").reset_index().melt(
+        id_vars=LABEL, var_name="service", value_name="flows")
+    rows["label_flows"] = rows[LABEL].map(totals)
+    return rows.assign(pct=rows.flows.div(rows.label_flows).mul(100))
+
+
+def destination_ports(data):
+    ports = data["id.resp_p"].value_counts().rename_axis("port").reset_index(name="flows")
+    ports = ports.sort_values(["flows", "port"], ascending=[False, True], ignore_index=True)
+    return ports.assign(pct=ports.flows.div(len(data)).mul(100),
+                        cumulative_pct=ports.flows.cumsum().div(len(data)).mul(100))
+
+
 def exploratory():
-    from .visuals import eda_figures
+    from .visuals import eda_figures, extended_eda_figures
 
     data = read_d1()
     summary = shares(data)
@@ -61,6 +91,10 @@ def exploratory():
             records.append((label, col, len(group), q1, med, q3, q3-q1))
     write_table(pd.DataFrame(records, columns=[LABEL, "direction", "n", "q1", "median", "q3", "iqr"]), "b3_packets")
     eda_figures(data, summary, row_percent)
+    durations = write_table(duration_by_label(data), "b4_duration")
+    services = write_table(service_distribution(data), "b5_service")
+    ports = write_table(destination_ports(data), "b7_ports")
+    write_table(extended_eda_figures(data, durations, services, ports), "b6_hexbin")
     return tcp
 
 
@@ -138,7 +172,7 @@ def payload_scenarios(data):
 
 
 def m1_to_m3():
-    from .visuals import m123_figures
+    from .visuals import m123_figures, m1_d2_figure
 
     data = read_d1()
     base, compact = shares(data), shares(d2(data))
@@ -170,6 +204,7 @@ def m1_to_m3():
     write_table(compact_scenarios, "m3_scenarios_d2")
     write_table(compact_gini, "m3_gini_d2")
     m123_figures(base, rates, detail, scenarios, curves)
+    m1_d2_figure(delta, len(data))
     return ranks, shift, gini
 
 
@@ -180,12 +215,52 @@ def correlation_table(data, method="spearman", reference_scope="D1"):
     for label, group in groups:
         corr = full if label == reference_scope else group[CORR_COLUMNS].corr(method=method)
         for a, b in combinations(CORR_COLUMNS, 2):
-            n = int(group[[a, b]].dropna().shape[0])
-            rows.append((label, a, b, method, n, group[a].nunique(), group[b].nunique(),
-                         full.loc[a, b], corr.loc[a, b], corr.loc[a, b] - full.loc[a, b], n < 100))
+            pair = group[[a, b]].dropna()
+            n = len(pair)
+            unique_a, unique_b = pair.nunique()
+            reason = ("Dưới hai quan sát hợp lệ" if n < 2 else
+                      "Có biến hằng" if min(unique_a, unique_b) < 2 else "")
+            coefficient = np.nan if reason else corr.loc[a, b]
+            rows.append((label, a, b, method, n, unique_a, unique_b, full.loc[a, b], coefficient,
+                         coefficient - full.loc[a, b], n < 100, reason))
     return pd.DataFrame(rows, columns=[
-        "scope", "a", "b", "method", "n", "unique_a", "unique_b", "overall", "coefficient", "delta", "small_group"
+        "scope", "a", "b", "method", "n", "unique_a", "unique_b", "overall",
+        "coefficient", "delta", "small_group", "undefined_reason",
     ])
+
+
+def duration_sample(data, scenario):
+    if scenario == "T0":
+        return data
+    positive = data.loc[data.flow_duration.gt(0)]
+    if scenario == "T1":
+        return positive
+    if scenario == "T2":
+        return positive.assign(
+            flow_pkts_per_sec=(positive.fwd_pkts_tot + positive.bwd_pkts_tot).div(positive.flow_duration))
+    raise ValueError(f"Kịch bản thời lượng chưa được hỗ trợ: {scenario}")
+
+
+def duration_sensitivity(data, t0_tables):
+    samples = {scenario: duration_sample(data, scenario) for scenario in ("T1", "T2")}
+    membership = pd.DataFrame({f"row_id_{scenario}": sample.row_id.to_numpy() for scenario, sample in samples.items()})
+    if not membership.row_id_T1.equals(membership.row_id_T2):
+        raise ValueError("T1 và T2 phải có cùng row_id.")
+    corr = pd.concat([
+        *(table.assign(scenario="T0") for table in t0_tables),
+        *(correlation_table(sample, method).assign(scenario=scenario)
+          for scenario, sample in samples.items() for method in ("spearman", "pearson")),
+    ], ignore_index=True)
+    keys = ["scope", "a", "b", "method"]
+    wide = corr.pivot(index=keys, columns="scenario", values=["coefficient", "n"])
+    estimates = wide["coefficient"].reindex(columns=DURATION_SCENARIOS).rename_axis(columns=None)
+    counts = wide["n"].reindex(columns=DURATION_SCENARIOS).add_prefix("n_").rename_axis(columns=None)
+    delta = estimates.join(counts).assign(delta_filter=lambda x: x.T1 - x.T0,
+                                          delta_recalculated=lambda x: x.T2 - x.T1).reset_index()
+    write_table(membership, "m4_duration_rows")
+    write_table(corr, "m4_duration_corr")
+    write_table(delta, "m4_duration_delta")
+    return corr, delta
 
 
 def ranked_corr(x, y):
@@ -216,14 +291,16 @@ def bootstrap_delta(data, rounds=500, seed=42):
 
 
 def m4():
-    from .visuals import m4_figures
+    from .visuals import correlation_figures, m4_figures
 
-    data = read_d1([LABEL, *CORR_COLUMNS])
+    data = read_d1(["row_id", LABEL, *CORR_COLUMNS])
     corr = write_table(correlation_table(data), "m4_corr")
-    write_table(correlation_table(data, "pearson"), "m4_pearson")
+    pearson = write_table(correlation_table(data, "pearson"), "m4_pearson")
     boot = bootstrap_delta(data)
     pair = corr.loc[corr.a.eq("flow_duration") & corr.b.eq(PAYLOAD)]
     boot = boot.merge(pair[["scope", "a", "b", "overall", "coefficient", "delta"]], on="scope", validate="1:1")
     write_table(boot, "m4_bootstrap")
     m4_figures(corr, boot)
+    sensitivity, changes = duration_sensitivity(data, (corr, pearson))
+    correlation_figures(corr, pearson, sensitivity, changes, len(data))
     return boot
